@@ -331,7 +331,14 @@ export class GameEngine {
       if (seat) {
         this._remapPlayerId(seat.id, id);
         seat.online = true;
-        seat.name = clean;
+        // A returning device may rename itself, but not into somebody else's
+        // name — the new-seat path refuses that, and two players sharing a name
+        // makes the log and the "who called it" banner ambiguous. Refusing the
+        // reclaim would strand a hand, so the seat keeps the name the table
+        // already knows it by.
+        const taken = this.players.some((p) => p !== seat && p.online
+          && p.name.toLowerCase() === clean.toLowerCase());
+        if (!taken) seat.name = clean;
         if (isHost) { seat.isHost = true; this.hostId = id; }
         return { ok: true, reconnected: true, playerId: id };
       }

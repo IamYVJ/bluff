@@ -1449,6 +1449,15 @@ section('The engine: reconnects, snapshots and host controls');
   same(e.hands['p1-new'].map((c) => c.id), before, 'and the same physical cards');
   eq(e.hands.p1, undefined, 'under the new transport id only');
 
+  // A returning device may not rename itself into another online player's name.
+  const other = e.getPlayer('p0').name;
+  const rn = e.addPlayer('p1-newer', other.toUpperCase(), { clientId: 'c1' });
+  eq(rn.ok && rn.reconnected, true, 'a reclaim into a taken name still succeeds');
+  eq(e.getPlayer('p1-newer').name, 'Bo', 'but the seat keeps the name the table knows');
+  eq(e.handCount('p1-newer'), 2, 'and the hand');
+  eq(e.addPlayer('p1-newest', 'Bobby', { clientId: 'c1' }).ok, true, 'a free rename is allowed');
+  eq(e.getPlayer('p1-newest').name, 'Bobby', 'and takes effect');
+
   e.markOffline('p2');
   eq(e.players.length, 3, 'a mid-game disconnect HOLDS the seat');
   eq(e.handCount('p2'), 1, 'because deleting a hand would delete cards out of the deck');
