@@ -177,17 +177,20 @@ export const BROKER_CONFIG = null;
 export const MAX_REFUSED_FRAMES = 120;
 
 /**
- * How long a connection may sit half-open before the host forgets it.
+ * How long a connection may go without a valid JOIN before the host forgets it.
  *
  * This is not a tight network timeout and must not become one. It never
- * interrupts a connection that has opened, and it never shortens a handshake —
- * an honest ICE negotiation over a TURN relay on a bad phone network finishes
- * in a few seconds, so thirty is an order of magnitude of slack.
+ * touches a connection that has said a usable hello, and it never shortens a
+ * handshake — an honest ICE negotiation over a TURN relay on a bad phone
+ * network finishes in a few seconds, so thirty is an order of magnitude of
+ * slack.
  *
- * It exists because MAX_CONNECTIONS counts connections we ACCEPTED, and a
- * DataConnection that never opens does not reliably fire 'close' or 'error'.
- * Without a reaper those slots are held for the life of the tab, and the table
- * that cannot be joined is the host's own.
+ * It exists because MAX_CONNECTIONS counts connections we ACCEPTED, and neither
+ * a DataConnection that never opens nor one that opens and then says nothing
+ * reliably fires 'close' or 'error'. Without a reaper those slots are held for
+ * the life of the tab, and the table that cannot be joined is the host's own.
+ * (Eviction at the cap, below, is the second half: it makes sure a flood of
+ * silent connections can never lock out somebody who is actually joining.)
  */
 const HANDSHAKE_BUDGET_MS = 30000;
 
@@ -563,6 +566,7 @@ function inertTransport(handlers, err) {
     playerIds() { return []; },
     isOpen() { return false; },
     refusedFrames() { return 0; },
+    attachedCount() { return 0; },
     badFrames() { return 0; },
     destroy() {},
   };
@@ -670,7 +674,7 @@ function attachBrokerRecovery(peer, handlers = {}) {
  * should tell the sender why, because a joiner who is dropped in silence sits on
  * a spinner until their own deadline expires.
  */
-export function createHost(code, handlers = {}) {
+export function createHost(code, handlers = {}, { handshakeBudgetMs = HANDSHAKE_BUDGET_MS } = {}) {
   if (!peerAvailable()) return inertTransport(handlers, PEER_MISSING);
 
   const peerId = peerIdForCode(code);
@@ -680,6 +684,9 @@ export function createHost(code, handlers = {}) {
   const peer = newPeer(peerId);
   const connections = new Map();  // connId -> DataConnection, open and usable
   const attached = new Set();     // every conn accepted, open or still opening
+  // Accepted connections that have not yet said a usable hello, oldest first
+  // (Map iteration is insertion order). Each value evicts its own connection.
+  const unjoined = new Map();     // conn -> evict()
   const recovery = attachBrokerRecovery(peer, handlers);
   let refusedTotal = 0;
 
@@ -695,9 +702,19 @@ export function createHost(code, handlers = {}) {
     // there explains why it is 24 and not 8. Counted over connections ACCEPTED
     // rather than connections that finished opening, or a flood of half-open
     // ones would never be counted at all.
+    //
+    // AT THE CAP, THE OLDEST CONNECTION THAT HAS NEVER JOINED IS EVICTED to make
+    // room. Refusing the newcomer instead would let MAX_CONNECTIONS silent
+    // connections lock every real player out, including a seated guest whose
+    // reconnect is exactly the arrival that matters. Joined connections are
+    // never evicted; if there are none to evict, the newcomer is the one refused.
     if (attached.size >= MAX_CONNECTIONS) {
-      try { conn.close(); } catch (_) {}
-      return;
+      const oldest = unjoined.values().next().value;
+      if (!oldest) {
+        try { conn.close(); } catch (_) {}
+        return;
+      }
+      oldest();
     }
 
     // A peer chooses its own id, so its length is its choice too. Anything that
@@ -734,34 +751,32 @@ export function createHost(code, handlers = {}) {
     let joinedAs = null;
     let joined = false;
 
-    // See HANDSHAKE_BUDGET_MS. Cleared the moment the connection opens, so a
-    // live connection is never touched by it.
+    // Forget this connection WITHOUT telling the caller it left: it never
+    // joined, so it was never seated, and announcing its departure would mark a
+    // seat away that is being played by somebody else's live channel.
+    // close(), NOT drop(), for the same reason.
+    const evict = () => {
+      stopReaper();
+      attached.delete(conn);
+      unjoined.delete(conn);
+      if (connections.get(conn.peer) === conn) connections.delete(conn.peer);
+      try { conn.close(); } catch (_) {}
+    };
+    unjoined.set(conn, evict);
+
+    // See HANDSHAKE_BUDGET_MS. Runs until the first valid JOIN, so a live
+    // connection that has said hello is never touched by it, and one that has
+    // opened and then said nothing is not allowed to hold a slot forever.
     let reaper = setTimeout(() => {
       reaper = null;
-      // BY THIS CONNECTION, NOT BY THIS PEER. The two are only the same while a
-      // peer has one connection at a time, and the case this whole file is built
-      // around is the one where it does not: a phone that loses signal does not
-      // close its channel politely, so it comes back on a SECOND connection
-      // while the first is still open and still in the map. If that second
-      // connection then stalls in ICE, a `connections.has(conn.peer)` test would
-      // ask "is anything from this peer connected?", get yes, and return —
-      // leaving a connection that never opened in `attached` forever. `attached`
-      // is what MAX_CONNECTIONS counts, so each stalled reconnect would burn a
-      // slot permanently, and enough of them makes the table nobody can join the
-      // host's own.
-      //
-      // Only the 'open' handler writes to `connections`, and it calls
-      // stopReaper() first, so today this can never be true and the guard is
-      // belt and braces. It is kept, and kept correct, because "the reaper
-      // cannot fire on a live connection" is an invariant held by a different
-      // function.
-      if (connections.get(conn.peer) === conn) return;
-      attached.delete(conn);
-      // close(), NOT drop(). drop() fires onDisconnect, and a connection that
-      // never opened was never seated — announcing its departure would mark a
-      // seat away that is being played by somebody else's live channel.
-      try { conn.close(); } catch (_) {}
-    }, HANDSHAKE_BUDGET_MS);
+      // BY THIS CONNECTION, NOT BY THIS PEER. A phone that loses signal does
+      // not close its channel politely, so it comes back on a SECOND connection
+      // while the first is still open; if that second one stalls, asking "is
+      // anything from this peer connected?" would say yes and leak the slot.
+      // So the test is on this connection's own `joined`, and eviction removes
+      // only this connection's own map entry (see evict()).
+      if (!joined) evict();
+    }, handshakeBudgetMs);
 
     const stopReaper = () => { if (reaper) { clearTimeout(reaper); reaper = null; } };
 
@@ -771,7 +786,6 @@ export function createHost(code, handlers = {}) {
     };
 
     conn.on('open', () => {
-      stopReaper();
       // The same remote peer can open a second DataConnection without closing
       // the first. Overwriting the map entry would leak the old one — still
       // open, still counted, never closed — so it is retired explicitly.
@@ -804,6 +818,8 @@ export function createHost(code, handlers = {}) {
         if (joined && hello.clientId !== joinedAs) { refuse(); return; }
         joined = true;
         joinedAs = hello.clientId;
+        stopReaper();
+        unjoined.delete(conn);
         if (handlers.onJoin) handlers.onJoin(playerIdForConn(conn.peer), hello);
         return;
       }
@@ -814,6 +830,7 @@ export function createHost(code, handlers = {}) {
     const drop = () => {
       stopReaper();
       attached.delete(conn);
+      unjoined.delete(conn);
       // Only if THIS connection is the one currently seated. A stale connection
       // closing after a reconnect has already taken the seat must not fire a
       // disconnect against the seat that was just handed back.
@@ -849,6 +866,9 @@ export function createHost(code, handlers = {}) {
      *  identities. Not shown to anybody; it exists so the suite can prove the
      *  caps bite rather than assuming they do. */
     refusedFrames() { return refusedTotal; },
+
+    /** Connections currently accepted, open or still opening. For the suite. */
+    attachedCount() { return attached.size; },
 
     sendTo(playerId, msg) {
       const connId = connIdForPlayer(playerId);

@@ -10,6 +10,10 @@ a room, everyone else types a four-character code, and the cards go to the
 devices. No accounts, no install, no server holding the game — the phones talk
 to each other directly over WebRTC.
 
+The page also loads a GoatCounter beacon, a cookieless page-view counter (path,
+referrer, browser, screen size and country, with no game data), and reads this
+page's visitor count back for the footer. Blocking it changes nothing.
+
 It is a static site: eleven ES modules, one stylesheet, one service worker and
 no build step. `package.json` has no `dependencies` key and that is not an
 accident.
@@ -196,7 +200,7 @@ js/
   util.js             room codes, client id, localStorage, session
   main.js             wiring
 scripts/
-  test-engine.mjs     the harness — ~3,500 assertions, no framework
+  test-engine.mjs     the harness — ~3,550 assertions, no framework
   gen-icons.js        hand-written PNG encoder, SDF shapes, 4× supersampling
   peershim.mjs        a fake PeerJS for testing the transport without a network
 ```
@@ -217,6 +221,12 @@ hand.
 collide and peer ids change on every reconnect, so either would be a seat anyone
 could steal. `bluff.clientId` persists in localStorage, which is why the reset
 button must never clear it.
+
+Threat model: the ticket is a bearer token, so anyone holding it can take the
+seat. That is the host, anyone with the device, and any script running on the
+site's origin. GitHub Pages project sites share one origin per user, so a
+sibling app's scripts can read `bluff.clientId` from localStorage. It stops a
+stranger who knows only the room code and a name, and nothing more.
 
 ---
 

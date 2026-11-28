@@ -16,7 +16,7 @@
 // against them.
 //
 // That cannot be fixed inside this file — an authoritative server is the fix,
-// and js/config.js keeps the seam for it — but it CAN be made no worse, and
+// and js/intents.js (applyGameIntent) keeps the seam for it — but it CAN be made no worse, and
 // that is a live constraint on every line below:
 //
 //   * No hand and no pile content is ever logged. Not to the console, not into
@@ -40,6 +40,7 @@ import {
   MIN_PLAYERS, MAX_PLAYERS, JOKER, DEFAULT_CONFIG, REVEAL_HOLD_MS,
   normalizeConfig, cleanName, deckSize, dealCounts, describeConfig,
   rankLabel, rankName, plural, nextSeat, CLOCKWISE,
+  RANKS, SUITS, MAX_DECKS, CARDS_PER_DECK, JOKERS_PER_DECK, MAX_PLAY_CEILING,
 } from './rules.js';
 import { buildDeck, shuffle, deal, takeByRank, handCounts } from './cards.js';
 import { legalClaims, ruleFollowsSequence } from './claims.js';
@@ -47,7 +48,7 @@ import { legalClaims, ruleFollowsSequence } from './claims.js';
 // and is called from startBlocker() below so the host reads the same sentence
 // live in the lobby that stops the deal. guards.js imports only rules.js, so
 // there is no cycle here.
-import { configBlocker } from './guards.js';
+import { configBlocker, validPlayerId } from './guards.js';
 
 export const PHASES = Object.freeze({
   LOBBY: 'lobby',
@@ -81,6 +82,123 @@ export const STEPS = Object.freeze({
 
 const LOG_LIMIT = 14;
 const CLAIM_HISTORY_LIMIT = 24;
+
+// ---------------------------------------------------------------------------
+// Snapshot validation. A snapshot comes out of localStorage, which any script
+// on the origin can write, so restore() treats it as untrusted input.
+// ---------------------------------------------------------------------------
+
+const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const MAX_TOTAL_CARDS = MAX_DECKS * (CARDS_PER_DECK + JOKERS_PER_DECK);
+
+function cardProblem(c) {
+  if (!isPlain(c)) return 'a card is not an object';
+  if (typeof c.id !== 'string') return 'a card has no id';
+  if (c.rank !== JOKER && !RANKS.includes(c.rank)) return 'a card has an unknown rank';
+  if (c.suit != null && !SUITS.includes(c.suit)) return 'a card has an unknown suit';
+  return null;
+}
+
+function cardsProblem(list, label) {
+  if (!Array.isArray(list)) return `${label} is not a list`;
+  if (list.length > MAX_TOTAL_CARDS) return `${label} is too large`;
+  for (const c of list) {
+    const bad = cardProblem(c);
+    if (bad) return `${label}: ${bad}`;
+  }
+  return null;
+}
+
+const nullOrString = (v) => v == null || typeof v === 'string';
+const nullOrFinite = (v) => v == null || (typeof v === 'number' && Number.isFinite(v));
+
+/**
+ * Why a snapshot cannot be restored, or null if it can. Never throws.
+ */
+export function snapshotProblem(s) {
+  if (!isPlain(s)) return 'not an object';
+  if (!Object.values(PHASES).includes(s.phase)) return 'unknown phase';
+  if (!Object.values(STEPS).includes(s.step)) return 'unknown step';
+
+  if (!Array.isArray(s.players) || s.players.length < 1 || s.players.length > MAX_PLAYERS) {
+    return 'bad player count';
+  }
+  const ids = new Set();
+  for (const p of s.players) {
+    if (!isPlain(p)) return 'a player is not an object';
+    if (!validPlayerId(p.id) || p.id === '__proto__') return 'bad player id';
+    if (ids.has(p.id)) return 'duplicate player id';
+    ids.add(p.id);
+    if (typeof p.name !== 'string' || !cleanName(p.name)) return 'bad player name';
+    if (!nullOrString(p.clientId)) return 'bad clientId';
+  }
+
+  if (!isPlain(s.hands)) return 'hands is not an object';
+  let total = 0;
+  for (const id of Object.keys(s.hands)) {
+    if (!ids.has(id)) return 'a hand belongs to nobody seated';
+    const bad = cardsProblem(s.hands[id], 'hand');
+    if (bad) return bad;
+    total += s.hands[id].length;
+  }
+  const bad = cardsProblem(s.pile, 'pile') || cardsProblem(s.lastPlayCards, 'lastPlayCards');
+  if (bad) return bad;
+  total += s.pile.length;
+  if (total > MAX_TOTAL_CARDS) return 'more cards than any table can hold';
+
+  if (s.dir !== 1 && s.dir !== -1) return 'bad direction';
+  if (!Number.isInteger(s.turn) || s.turn < 0 || s.turn >= s.players.length) return 'turn out of range';
+
+  if (s.claim != null) {
+    const c = s.claim;
+    if (!isPlain(c) || !ids.has(c.playerId)) return 'claim by nobody seated';
+    if (!RANKS.includes(c.rank)) return 'claim has an unknown rank';
+    if (!Number.isInteger(c.count) || c.count < 1 || c.count > MAX_PLAY_CEILING) return 'bad claim count';
+  }
+  if (s.phase === PHASES.PLAY && s.step === STEPS.CHALLENGE_WINDOW && s.claim == null) {
+    return 'a challenge window with nothing to challenge';
+  }
+
+  if (!nullOrFinite(s.challengeEndsAt) || !nullOrFinite(s.revealEndsAt)) return 'bad deadline';
+  if (!nullOrString(s.hostId) || !nullOrString(s.winner) || !nullOrString(s.pendingWinnerId)) {
+    return 'bad id field';
+  }
+  if (s.gamesPlayed != null && (!Number.isInteger(s.gamesPlayed) || s.gamesPlayed < 0)) {
+    return 'bad gamesPlayed';
+  }
+  if (s.sequenceRank != null && !RANKS.includes(s.sequenceRank)) return 'bad sequenceRank';
+  return null;
+}
+
+function restoreSeen(v) {
+  if (!isPlain(v) || !isPlain(v.counts)) return null;
+  const counts = Object.create(null);
+  for (const k of Object.keys(v.counts)) {
+    if ((k === JOKER || RANKS.includes(k)) && Number.isInteger(v.counts[k]) && v.counts[k] > 0) {
+      counts[k] = v.counts[k];
+    }
+  }
+  return { takerId: typeof v.takerId === 'string' ? v.takerId : null, counts };
+}
+
+function restoreReveal(v) {
+  if (!isPlain(v)) return null;
+  const str = (x) => (typeof x === 'string' ? x : '');
+  const id = (x) => (typeof x === 'string' ? x : null);
+  return {
+    claimRank: RANKS.includes(v.claimRank) ? v.claimRank : null,
+    claimCount: Number.isInteger(v.claimCount) ? v.claimCount : 0,
+    cards: (Array.isArray(v.cards) ? v.cards : [])
+      .filter((c) => isPlain(c) && (c.rank === JOKER || RANKS.includes(c.rank)))
+      .slice(0, MAX_PLAY_CEILING)
+      .map((c) => ({ rank: c.rank, suit: SUITS.includes(c.suit) ? c.suit : null })),
+    playerId: id(v.playerId), playerName: str(v.playerName),
+    challengerId: id(v.challengerId), challengerName: str(v.challengerName),
+    truthful: !!v.truthful, jokerSaved: !!v.jokerSaved,
+    takerId: id(v.takerId), takerName: str(v.takerName),
+    pileSize: Number.isInteger(v.pileSize) ? v.pileSize : 0,
+  };
+}
 
 export class GameEngine {
   constructor() { this.reset(); }
@@ -195,6 +313,13 @@ export class GameEngine {
    * anywhere but the host. Same rule as sequence's addPlayer(), and it applies
    * to both transports for the same reason: PeerJS signalling is a public
    * broker, not a LAN.
+   *
+   * Threat model. The clientId is a bearer token: anyone who holds it can take
+   * the seat. That means the host (who sees every clientId), anyone with the
+   * device, and any script running on the page's origin. GitHub Pages project
+   * sites share ONE origin per user, so a sibling app's scripts can read
+   * localStorage `bluff.clientId`. It is built to stop a stranger who only has
+   * the room code and a name; it is not built to stop any of those.
    */
   addPlayer(id, name, { isHost = false, clientId = null } = {}) {
     const clean = cleanName(name);
@@ -629,6 +754,7 @@ export class GameEngine {
    */
   _resolveChallenge(challenger, now) {
     const claimer = this.getPlayer(this.claim.playerId);
+    const claimerName = claimer ? claimer.name : 'A player who has left';
     const cards = this.lastPlayCards;
     const wild = this.config.jokerMode === 'wild';
 
@@ -640,7 +766,9 @@ export class GameEngine {
     const truthful = cards.every((c) => c.rank === this.claim.rank || (wild && c.rank === JOKER));
     const jokerSaved = wild && truthful && cards.some((c) => c.rank === JOKER);
 
-    const taker = truthful ? challenger : claimer;
+    // `claimer` is only ever null from corrupt state (a claim whose player is
+    // not seated); the challenger takes the pile rather than crash the host.
+    const taker = truthful ? challenger : (claimer || challenger);
     const pileSize = this.pile.length;
     this._takePile(taker.id);
 
@@ -653,7 +781,7 @@ export class GameEngine {
       // which deck the card came from and let two reveals be correlated.
       cards: cards.map((c) => ({ rank: c.rank, suit: c.suit })),
       playerId: claimer ? claimer.id : null,
-      playerName: claimer ? claimer.name : '',
+      playerName: claimerName,
       challengerId: challenger.id,
       challengerName: challenger.name,
       truthful,
@@ -673,8 +801,8 @@ export class GameEngine {
     this.seen = { takerId: taker.id, counts: seenCounts };
 
     this._log(truthful
-      ? `${challenger.name} called it. ${claimer.name} was telling the truth${jokerSaved ? ' — a joker covered it' : ''}; ${challenger.name} takes ${plural(pileSize, 'card')}.`
-      : `${challenger.name} called it. ${claimer.name} was lying and takes ${plural(pileSize, 'card')}.`);
+      ? `${challenger.name} called it. ${claimerName} was telling the truth${jokerSaved ? ' — a joker covered it' : ''}; ${challenger.name} takes ${plural(pileSize, 'card')}.`
+      : `${challenger.name} called it. ${claimerName} was lying and takes ${plural(pileSize, 'card')}.`);
 
     // The pile is gone, so the pile rules' chain restarts and the next claim
     // may be anything. `sequenceRank` is deliberately NOT cleared here — the
@@ -691,7 +819,7 @@ export class GameEngine {
     // their hand is emphatically not empty and the pending win evaporates —
     // they are back in the game, which is exactly what should happen.
     // ------------------------------------------------------------------
-    if (truthful && this.pendingWinnerId === claimer.id && this.handCount(claimer.id) === 0) {
+    if (claimer && truthful && this.pendingWinnerId === claimer.id && this.handCount(claimer.id) === 0) {
       // `truthful` is merged in rather than left off, because every caller of
       // challenge() branches on it to word the reveal, and a challenge that
       // happens to end the game is still a challenge that was answered.
@@ -911,15 +1039,53 @@ export class GameEngine {
       // Carried anyway so a restore can tell "no window" from "a window whose
       // value we lost", which restore() would otherwise read as the former.
       challengeEndsAt: this.challengeEndsAt, revealEndsAt: this.revealEndsAt,
+      sequenceRank: this.sequenceRank,
       pendingWinnerId: this.pendingWinnerId, winner: this.winner,
       log: this.log, gamesPlayed: this.gamesPlayed,
     };
   }
 
+  /**
+   * Load a snapshot, or refuse it and leave a fresh lobby. Returns true when
+   * the snapshot was accepted. Fields are copied one by one from a validated
+   * snapshot, so a hostile or corrupt blob cannot shadow a method or add state.
+   */
   restore(s) {
-    if (!s) return;
     this.reset();
-    Object.assign(this, s);
+    if (snapshotProblem(s)) return false;
+    this.phase = s.phase;
+    this.step = s.step;
+    this.hostId = s.hostId == null ? null : s.hostId;
+    this.players = s.players.map((p) => ({
+      id: p.id, name: cleanName(p.name), isHost: !!p.isHost,
+      clientId: typeof p.clientId === 'string' ? p.clientId : null,
+      online: !!p.online, isBot: !!p.isBot,
+    }));
+    this.config = normalizeConfig(s.config);
+    this.dir = s.dir;
+    const cardOf = (c) => ({ id: c.id, rank: c.rank, suit: c.suit == null ? null : c.suit });
+    this.hands = {};
+    for (const id of Object.keys(s.hands)) this.hands[id] = s.hands[id].map(cardOf);
+    this.pile = s.pile.map(cardOf);
+    this.lastPlayCards = s.lastPlayCards.map(cardOf);
+    this.turn = s.turn;
+    this.claim = s.claim ? { playerId: s.claim.playerId, rank: s.claim.rank, count: s.claim.count } : null;
+    this.claimHistory = (Array.isArray(s.claimHistory) ? s.claimHistory : [])
+      .filter((c) => isPlain(c) && typeof c.playerId === 'string'
+        && RANKS.includes(c.rank) && Number.isInteger(c.count))
+      .map((c) => ({ playerId: c.playerId, rank: c.rank, count: c.count }))
+      .slice(-CLAIM_HISTORY_LIMIT);
+    this.reveal = restoreReveal(s.reveal);
+    this.seen = restoreSeen(s.seen);
+    this.challengeEndsAt = s.challengeEndsAt == null ? null : s.challengeEndsAt;
+    this.revealEndsAt = s.revealEndsAt == null ? null : s.revealEndsAt;
+    this.sequenceRank = s.sequenceRank == null ? null : s.sequenceRank;
+    this.pendingWinnerId = s.pendingWinnerId == null ? null : s.pendingWinnerId;
+    this.winner = s.winner == null ? null : s.winner;
+    this.log = (Array.isArray(s.log) ? s.log : [])
+      .filter((l) => typeof l === 'string').slice(-LOG_LIMIT);
+    this.gamesPlayed = s.gamesPlayed == null ? 0 : s.gamesPlayed;
+    return true;
   }
 
   // -------------------------------------------------------------------------

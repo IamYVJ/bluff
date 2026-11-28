@@ -40,7 +40,7 @@ import {
 import {
   buildDeck, shuffle, deal, countOf, handCounts, groupHand, sortHand, takeByRank,
 } from '../js/cards.js';
-import { GameEngine, PHASES, STEPS } from '../js/state.js';
+import { GameEngine, PHASES, STEPS, snapshotProblem } from '../js/state.js';
 import {
   MAX_TYPE_LEN, MAX_FRAME_BYTES, MAX_CONNECTIONS, MAX_NAME_BYTES,
   validEnvelope, TokenBucket, validClientId, validPlayerId, validName,
@@ -1488,6 +1488,80 @@ section('The engine: reconnects, snapshots and host controls');
   eq(older.handCount('p0-older'), 1, 'and the isHost flag is enough on its own');
 }
 
+// A SNAPSHOT IS UNTRUSTED INPUT. localStorage is writable by any script on the
+// origin, so restore() validates before it copies and refuses with a fresh lobby.
+{
+  const e = table(3, { decks: 2, jokers: 2, rankRule: 'ascending' });
+  setHands(e, { p0: ['A', 'K'], p1: ['2'], p2: ['3'] });
+  e.playCards('p0', ['K'], 'A', T0);
+  e.sequenceRank = 'A';
+  const snap = JSON.parse(JSON.stringify(e.snapshot()));
+
+  const r = new GameEngine();
+  eq(r.restore(snap), true, 'a good snapshot restores and says so');
+  eq(r.sequenceRank, 'A', 'the ascending cycle survives a host reload');
+  eq(e.snapshot().sequenceRank, 'A', 'because snapshot() now carries sequenceRank');
+  eq(snapshotProblem(snap), null, 'and snapshotProblem finds nothing wrong');
+
+  const cardsOf = (n) => Array.from({ length: n }, (_, i) => ({ id: `X${i}`, rank: '2', suit: 'S' }));
+  const bad = {
+    'null': null,
+    'an unknown phase': { phase: 'x' },
+    'nine players': { ...snap, players: Array.from({ length: 9 }, (_, i) => ({ id: `q${i}`, name: `N${i}`, clientId: null })) },
+    'a non-string name': { ...snap, players: snap.players.map((p, i) => (i ? p : { ...p, name: 7 })) },
+    'a hand with rank Z': { ...snap, hands: { ...snap.hands, p1: [{ id: 'z', rank: 'Z', suit: 'S' }] } },
+    'a 5000-card pile': { ...snap, pile: cardsOf(5000) },
+    'a claim at an unseated id': { ...snap, claim: { ...snap.claim, playerId: 'nobody' } },
+    'a challenge window with no claim': { ...snap, claim: null },
+    'an extra method-shaped field': { ...snap, addPlayer: 'x' },
+  };
+  // The last one carries a valid body, so it is only refused if the whitelist
+  // is what is protecting the engine, not the validator.
+  for (const [what, s] of Object.entries(bad)) {
+    const x = new GameEngine();
+    x.addPlayer('keep', 'Keep', { isHost: true });
+    const res = x.restore(s);
+    if (what === 'an extra method-shaped field') {
+      eq(res, true, `${what} is ignored rather than refused`);
+    } else {
+      eq(res, false, `restore refuses ${what}`);
+      eq(x.phase, PHASES.LOBBY, `and leaves ${what} as a fresh lobby`);
+      eq(x.players.length, 0, `with nobody seated after ${what}`);
+    }
+    eq(typeof x.addPlayer, 'function', `and ${what} cannot shadow a method`);
+  }
+
+  const wide = new GameEngine();
+  wide.restore({ ...snap, config: { ...snap.config, decks: 99 } });
+  same(wide.config, normalizeConfig({ ...snap.config, decks: 99 }), 'an out-of-range config comes out normalized');
+
+  const logs = new GameEngine();
+  logs.restore({ ...snap, log: Array.from({ length: 500 }, (_, i) => `line ${i}`) });
+  ok(logs.log.length <= 14, 'and an enormous log is capped');
+}
+
+// A claim whose player has left must not crash the host (corrupt state only).
+{
+  const e = table(3);
+  setHands(e, { p0: ['A', 'K'], p1: ['2'], p2: ['3'] });
+  e.playCards('p0', ['K'], 'A', T0);
+  e.claim.playerId = 'ghost';
+  let res;
+  let threw = false;
+  try { res = e.challenge(e.nextPlayer.id, T0 + 1); } catch (_) { threw = true; }
+  eq(threw, false, 'challenging a claim by a missing player does not throw');
+  eq(res && res.ok, true, 'and resolves');
+  ok(!e.log.some((l) => l.includes('undefined')), 'with no undefined in the log');
+  ok(!JSON.stringify(e.publicState()).includes('undefined'), 'or in the public state');
+}
+
+// clientId is a bearer token and never leaves the host.
+{
+  const e = table(3);
+  const pub = JSON.stringify(e.publicState());
+  for (const p of e.players) ok(!pub.includes(p.clientId), `publicState carries no clientId (${p.clientId})`);
+}
+
 {
   const e = table(3);
   setHands(e, { p0: ['A', 'K'], p1: ['2'], p2: ['3'] });
@@ -2796,7 +2870,7 @@ section('The wire: two ends, one process');
       onError(err) { log.errors.push(err && err.type); },
       onBrokerDown() { log.brokerDown += 1; },
       onBrokerUp() { log.brokerUp += 1; },
-    });
+    }, opts.handshakeBudgetMs ? { handshakeBudgetMs: opts.handshakeBudgetMs } : undefined);
     function push() { t.pushState(engine.publicState(), (id) => engine.privateStateFor(id)); }
     return { engine, t, push, log };
   }
@@ -3135,6 +3209,75 @@ section('The wire: two ends, one process');
     ok(nobody.events.includes('err:peer-unavailable'), 'a code with no table behind it reports itself');
     ok(isFatalPeerError({ type: 'peer-unavailable' }) === false,
       'and is NOT in the fatal set — the host may simply not have opened the tab yet');
+  }
+
+  // --- a flood of silent connections cannot lock out a real player ---------
+  //
+  // A connection that opens and then says nothing never fires 'close'. Filling
+  // MAX_CONNECTIONS with them used to refuse everybody after, INCLUDING a
+  // seated guest reconnecting with their ticket. At the cap the oldest
+  // connection that has never joined is evicted instead.
+  {
+    const codeS = 'WWWW';
+    const tS = tableAt(codeS);
+    shim.flush();
+    const first = guestAt(codeS, 'Ivy', 'ticket-ivy');
+    shim.flush();
+    eq(tS.engine.players.length, 2, 'a guest is seated before the flood');
+
+    const silent = [];
+    for (let i = 0; i < MAX_CONNECTIONS; i++) {
+      const peer = new shim.FakePeer(`silent-${i}`);
+      shim.flush();
+      silent.push({ peer, conn: peer.connect(peerIdForCode(codeS)) });
+      shim.flush();
+    }
+    ok(tS.t.attachedCount() <= MAX_CONNECTIONS, 'the cap holds under a flood of silent connections');
+    eq(silent[0].conn.open, false, 'the earliest silent connection was evicted to make room');
+    eq(silent[MAX_CONNECTIONS - 1].conn.open, true, 'and the newest is still there');
+
+    const again = guestAt(codeS, 'Ivy', 'ticket-ivy');
+    shim.flush();
+    ok(again.last() !== null, 'the seated guest reconnects with their ticket even at the cap');
+    eq(tS.engine.players.length, 2, 'into the SAME seat');
+    eq(tS.engine.getPlayer(again.last().priv.playerId).online, true, 'online');
+    ok(tS.t.attachedCount() <= MAX_CONNECTIONS, 'and the cap still holds');
+    eq(silent[1].conn.open, false, 'at the price of the next-oldest silent connection');
+    eq(tS.log.drops.length, 0, 'evicting never announces a departure for a seat nobody held');
+
+    for (const { peer } of silent) peer.destroy();
+    again.g.destroy();
+    first.g.destroy();
+    tS.t.destroy();
+    shim.flush();
+  }
+
+  // --- the handshake reaper runs until the first JOIN ----------------------
+  {
+    const codeR = 'XXXX';
+    const tR = tableAt(codeR, { handshakeBudgetMs: 10 });
+    shim.flush();
+    const mute = new shim.FakePeer('mute');
+    shim.flush();
+    mute.connect(peerIdForCode(codeR));
+    shim.flush();
+    eq(tR.t.attachedCount(), 1, 'a silent connection holds a slot');
+
+    const joiner = guestAt(codeR, 'Jo', 'ticket-jo');
+    shim.flush();
+    eq(tR.t.attachedCount(), 2, 'next to a joined guest');
+
+    await new Promise((r) => setTimeout(r, 40));
+    shim.flush();
+    eq(tR.t.attachedCount(), 1, 'the silent one is reaped once the budget passes, even though it OPENED');
+    eq(tR.log.drops.length, 0, 'without onDisconnect, because it was never seated');
+    ok(!joiner.events.includes('close'), 'a joined guest outlives the budget');
+    eq(tR.engine.getPlayer(joiner.last().priv.playerId).online, true, 'and is still seated online');
+
+    joiner.g.destroy();
+    mute.destroy();
+    tR.t.destroy();
+    shim.flush();
   }
 
   // --- what a host hands back, and what an inert one has to match -----------

@@ -266,8 +266,9 @@ function startHost(rawName, opts = {}) {
   teardown();
   engine = new GameEngine();
 
-  if (opts.snapshot) {
-    engine.restore(opts.snapshot);
+  // restore() refuses a snapshot that fails validation and leaves the engine
+  // a fresh lobby, in which case the host simply sits down at a new table.
+  if (opts.snapshot && engine.restore(opts.snapshot)) {
     // THE HOST'S OWN SEAT MUST BE REMAPPED BEFORE ANYTHING READS IT. The
     // snapshot holds the peer id from before the reload; setting hostId
     // without moving the seat leaves the host as a player nobody can find,
